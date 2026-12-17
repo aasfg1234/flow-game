@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>流逝：生存挑戰 (v5.8)</title>
+    <title>流逝：生存挑戰 (v5.9)</title>
     <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@300;600&display=swap" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500&display=swap" rel="stylesheet">
 
@@ -290,10 +290,8 @@
     <div id="btn">按著<br>隨圓</div>
 
     <script>
-        const PANTRY_ID = "3b037575-e357-4684-9646-47f5b3ff2ee7";
-        const BASKET_NAME = "Rank_v1";
-        const PROXY_BASE = "https://corsproxy.io/?";
-        const TARGET_URL = `https://getpantry.cloud/apiv1/pantry/${PANTRY_ID}/basket/${BASKET_NAME}`;
+        const FIREBASE_PROJECT = "flow-game-liushi";
+        const FS_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT}/databases/(default)/documents`;
 
         const SECRET_SALT = "TheFlow_Survival_2025_HellMode_Secured";
         const CFG = { startRadius: 130, minRadius: 60, shrinkTime: 90, maxRoaches: 100 };
@@ -721,38 +719,112 @@
             }
         }
 
-        function safeFetch() {
-            const bustedUrl = PROXY_BASE + encodeURIComponent(TARGET_URL + `?_t=${Date.now()}`);
-            return fetch(bustedUrl).then(res => {
-                if(res.status === 429) throw new Error("API Busy (429)");
-                if(!res.ok) throw new Error("API Error " + res.status);
-                return res.json();
-            })
-            .then(data => {
-                if (!data || typeof data !== 'object' || Array.isArray(data)) {
-                    throw new Error("資料格式不對");
-                }
-                const hasScores = Object.prototype.hasOwnProperty.call(data, 'scores');
-                if (hasScores) {
-                    if (!Array.isArray(data.scores)) throw new Error("資料格式不對");
-                } else {
-                    if (Object.keys(data).length > 0) throw new Error("資料格式不對");
-                }
-                setStatus('#0f0');
-                data.success = true;
-                return data;
-            })
-            .catch(e => {
-                log("讀取: " + e.message);
-                if(e.message.includes("429")) setStatus('#ff0');
-                else setStatus('#f00');
-                return { scores: [], global_play_count: globalPlayCount, global_play_time: globalPlayTime, success: false };
-            });
+        function fsNum(field, fallback = 0) {
+            if (!field || typeof field !== 'object') return fallback;
+            if (field.doubleValue !== undefined) {
+                const n = Number(field.doubleValue);
+                return Number.isFinite(n) ? n : fallback;
+            }
+            if (field.integerValue !== undefined) {
+                const n = Number(field.integerValue);
+                return Number.isFinite(n) ? n : fallback;
+            }
+            return fallback;
         }
 
+        function fsStr(field) {
+            return field && typeof field.stringValue === 'string' ? field.stringValue : "";
+        }
+
+        function randomDocId() {
+            const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+            let id = '';
+            if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+                const bytes = new Uint8Array(20);
+                crypto.getRandomValues(bytes);
+                for (let i = 0; i < 20; i++) id += chars[bytes[i] % chars.length];
+            } else {
+                for (let i = 0; i < 20; i++) id += chars[Math.floor(Math.random() * chars.length)];
+            }
+            return id;
+        }
+
+        function safeFetch() {
+            if (!FIREBASE_PROJECT) {
+                log("排行榜尚未設定");
+                setStatus('#f00');
+                return Promise.resolve({ scores: [], global_play_count: globalPlayCount, global_play_time: globalPlayTime, success: false });
+            }
+
+            const queryBody = {
+                structuredQuery: {
+                    from: [{ collectionId: "scores" }],
+                    orderBy: [{ field: { fieldPath: "score" }, direction: "DESCENDING" }],
+                    limit: 10
+                }
+            };
+
+            const scoresReq = fetch(`${FS_BASE}:runQuery`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(queryBody)
+            }).then(res => {
+                if (res.status === 429) throw new Error("API Busy (429)");
+                if (!res.ok) throw new Error("API Error " + res.status);
+                return res.json();
+            }).then(rows => {
+                if (!Array.isArray(rows)) throw new Error("資料格式不對");
+                return rows
+                    .filter(r => r && r.document && r.document.fields)
+                    .map(r => {
+                        const f = r.document.fields;
+                        return {
+                            name: fsStr(f.name),
+                            score: fsNum(f.score, 0),
+                            signature: fsStr(f.signature)
+                        };
+                    });
+            });
+
+            const statsReq = fetch(`${FS_BASE}/stats/global`).then(res => {
+                if (res.status === 404) return { plays: 0, totalSec: 0 };
+                if (res.status === 429) throw new Error("API Busy (429)");
+                if (!res.ok) throw new Error("API Error " + res.status);
+                return res.json().then(doc => {
+                    const f = (doc && doc.fields) || {};
+                    return {
+                        plays: fsNum(f.plays, 0),
+                        totalSec: fsNum(f.totalSec, 0)
+                    };
+                });
+            });
+
+            return Promise.all([scoresReq, statsReq])
+                .then(([scores, stats]) => {
+                    setStatus('#0f0');
+                    return {
+                        scores,
+                        global_play_count: stats.plays,
+                        global_play_time: stats.totalSec,
+                        success: true
+                    };
+                })
+                .catch(e => {
+                    const msg = e && e.message ? e.message : String(e);
+                    log("讀取: " + msg);
+                    if (msg.includes("429")) setStatus('#ff0');
+                    else setStatus('#f00');
+                    return { scores: [], global_play_count: globalPlayCount, global_play_time: globalPlayTime, success: false };
+                });
+        }
+
+        let loadSeq = 0;
+
         function loadScores() {
+            const seq = ++loadSeq;
             const rb = document.getElementById('refreshBtn'); rb.style.animation = "spin 2s linear infinite";
-            safeFetch().then(data => {
+            return safeFetch().then(data => {
+                if (seq !== loadSeq) return;
                 if (data.success) {
                     hasLoadedScores = true;
                     let cleanScores = Array.isArray(data.scores) ? data.scores.filter(isValidEntry) : [];
@@ -764,7 +836,7 @@
                     scoreList.innerHTML = "<div class='loading'>連線失敗，點 ↻ 重試</div>";
                 }
             }).finally(() => {
-                rb.style.animation = "none";
+                if (seq === loadSeq) rb.style.animation = "none";
             });
         }
 
@@ -775,47 +847,65 @@
             }
             log("準備上傳...");
 
+            const roundedScore = Number(parseFloat(newScore).toFixed(2));
+            const submitName = playerName;
+
             submitQueue = submitQueue.then(() => {
-                let writtenList, writtenCount, writtenTime;
-                return safeFetch().then(data => {
-                    if (!data.success) {
-                        throw new Error("讀取失敗，為保護資料拒絕存檔");
+                if (!FIREBASE_PROJECT) {
+                    log("中止: 排行榜尚未設定");
+                    if (statusEl) {
+                        statusEl.innerHTML = "<span style='color:#ef5350; font-size:12px'>(網路不穩，未存檔)</span>";
                     }
+                    return;
+                }
 
-                    let list = Array.isArray(data.scores) ? data.scores.filter(isValidEntry) : [];
-                    let gCount = (data.global_play_count || 0) + 1;
-                    let gTime = (data.global_play_time || 0) + newScore;
+                const sig = generateSignature(submitName, roundedScore);
+                const docRoot = `projects/${FIREBASE_PROJECT}/databases/(default)/documents`;
+                const commitBody = {
+                    writes: [
+                        {
+                            update: {
+                                name: `${docRoot}/scores/${randomDocId()}`,
+                                fields: {
+                                    name: { stringValue: submitName },
+                                    score: { doubleValue: roundedScore },
+                                    signature: { stringValue: sig }
+                                }
+                            },
+                            updateTransforms: [
+                                { fieldPath: "ts", setToServerValue: "REQUEST_TIME" }
+                            ],
+                            currentDocument: { exists: false }
+                        },
+                        {
+                            update: {
+                                name: `${docRoot}/stats/global`,
+                                fields: {}
+                            },
+                            updateMask: { fieldPaths: [] },
+                            updateTransforms: [
+                                { fieldPath: "plays", increment: { integerValue: "1" } },
+                                { fieldPath: "totalSec", increment: { doubleValue: roundedScore } }
+                            ]
+                        }
+                    ]
+                };
 
-                    const sig = generateSignature(playerName, newScore);
-                    list.push({ name: playerName, score: newScore, date: Date.now(), signature: sig });
-                    list.sort((a, b) => b.score - a.score);
-                    list = list.slice(0, 100);
+                log(`寫入: Score=${roundedScore}`);
 
-                    writtenList = list;
-                    writtenCount = gCount;
-                    writtenTime = gTime;
-
-                    log(`寫入: Rank=${list.length}, Global=${gCount}, Time=${gTime}`);
-
-                    const postUrl = PROXY_BASE + encodeURIComponent(TARGET_URL);
-                    return fetch(postUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ scores: list, global_play_count: gCount, global_play_time: gTime })
-                    });
+                return fetch(`${FS_BASE}:commit`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(commitBody)
                 })
                 .then(res => {
-                    if(res.status === 429) throw new Error("API Busy (429)");
-                    if(!res.ok) throw new Error("Write Error " + res.status);
+                    if (res.status === 429) throw new Error("API Busy (429)");
+                    if (!res.ok) throw new Error("Write Error " + res.status);
                     log("上傳成功");
                     if (statusEl) {
                         statusEl.innerHTML = "<span style='color:var(--sage-green); font-size:12px'>(已永恆)</span>";
                     }
-                    hasLoadedScores = true;
-                    globalPlayCount = writtenCount;
-                    globalPlayTime = writtenTime;
-                    renderLeaderboard(writtenList);
-                    updateIDDisplay();
+                    return loadScores();
                 })
                 .catch(e => {
                     log("中止: " + e.message);
